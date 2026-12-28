@@ -393,9 +393,52 @@ static void run_full_probe(void) {
     }
     sum.found_adapter = true;
 
+    /* Acquire must use an entry from usbHsQueryAvailableInterfaces (valid ID). */
+    UsbHsInterfaceFilter avail_filter;
+    memset(&avail_filter, 0, sizeof(avail_filter));
+    avail_filter.Flags = UsbHsInterfaceFilterFlags_idVendor | UsbHsInterfaceFilterFlags_idProduct;
+    avail_filter.idVendor  = TARGET_VID;
+    avail_filter.idProduct = TARGET_PID;
+
+    static UsbHsInterface avail_ifaces[MAX_INTERFACES];
+    s32 avail_total = 0;
+    Result rc = usbHsQueryAvailableInterfaces(&avail_filter, avail_ifaces, sizeof(avail_ifaces), &avail_total);
+    log_printf("\n[AVAIL VID:PID] rc=0x%08X total=%d\n", rc, avail_total);
+
+    if (R_FAILED(rc) || avail_total <= 0) {
+        memset(&avail_filter, 0, sizeof(avail_filter));
+        avail_filter.Flags = UsbHsInterfaceFilterFlags_bInterfaceClass;
+        avail_filter.bInterfaceClass = 0xFF;
+        avail_total = 0;
+        rc = usbHsQueryAvailableInterfaces(&avail_filter, avail_ifaces, sizeof(avail_ifaces), &avail_total);
+        log_printf("[AVAIL cls=0xFF] rc=0x%08X total=%d\n", rc, avail_total);
+    }
+
+    if (R_FAILED(rc) || avail_total <= 0) {
+        s32 acq_total = 0;
+        Result arc = usbHsQueryAcquiredInterfaces(avail_ifaces, sizeof(avail_ifaces), &acq_total);
+        log_printf("[ACQUIRED] rc=0x%08X total=%d\n", arc, acq_total);
+        log_printf("[ERROR] No se encontro interfaz disponible para adquirir.\n");
+        print_summary(&sum);
+        return;
+    }
+
+    int target_avail = 0;
+    for (s32 i = 0; i < avail_total; i++) {
+        log_printf("  avail[%d] VID:PID=%04X:%04X IF=%u ID=0x%X\n",
+                   i, avail_ifaces[i].device_desc.idVendor, avail_ifaces[i].device_desc.idProduct,
+                   avail_ifaces[i].inf.interface_desc.bInterfaceNumber,
+                   (unsigned)avail_ifaces[i].inf.ID);
+        if (avail_ifaces[i].device_desc.idVendor == TARGET_VID &&
+            avail_ifaces[i].device_desc.idProduct == TARGET_PID) {
+            target_avail = i;
+            break;
+        }
+    }
+
     UsbHsClientIfSession s;
     memset(&s, 0, sizeof(s));
-    Result rc = usbHsAcquireUsbIf(&s, &g_ifaces[idx]);
+    rc = usbHsAcquireUsbIf(&s, &avail_ifaces[target_avail]);
     if (R_FAILED(rc)) {
         log_printf("\n[ERROR] usbHsAcquireUsbIf fallo: 0x%08X\n", rc);
         print_summary(&sum);
