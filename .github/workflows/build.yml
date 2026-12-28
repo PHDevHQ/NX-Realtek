@@ -36,7 +36,7 @@ jobs:
         shell: sh
         run: |
           [ -f /etc/profile.d/devkit-env.sh ] && . /etc/profile.d/devkit-env.sh
-          make dist
+          make -j$(nproc) dist
           ls -lh nx-realtek-*.zip sysmodule/out/nintendo_nx_arm64_armv8a/release/sysmodule.nsp
 
       - name: Upload NX-Realtek release zip
