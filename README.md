@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Sysmodule para Nintendo Switch que habilita adaptadores Ethernet USB Realtek RTL8152B (<code>0BDA:8152</code>) de forma nativa.</strong>
+  <strong>A Nintendo Switch sysmodule that natively enables Realtek RTL8152B (<code>0BDA:8152</code>) USB Ethernet adapters.</strong>
 </p>
 
 <p align="center">
@@ -15,65 +15,72 @@
 
 ---
 
-## Instalación y configuración
+## Why Does This Project Exist?
 
-> **Importante:** Solo un sysmodule puede interceptar `usb:hs` (`mitm.lst`). Si tienes instalado **NX-Tether** (`4200000000000E7B`), desactívalo o elimínalo antes de reiniciar con **NX-Realtek** (`4200000000000E7C`).
+The Wi-Fi module on my Nintendo Switch stopped working, and I didn't want to buy another Ethernet adapter just to get back online. I already had an **Amazon Ethernet Adapter (model / PN: `PS92LQ`)** built around the **Realtek RTL8152B** chipset, which isn't natively supported by the Switch (the system expects an ASIX AX88772 chip).
+
+That's how **NX-Realtek** started: a lightweight sysmodule dedicated solely to the `RTL8152B`, putting the hardware I already owned to work to bring wired networking back to the console without spending extra money.
+
+## Installation & Setup
+
+> **Important:** Only one sysmodule can intercept `usb:hs` (`mitm.lst`). If you have **NX-Tether** (`4200000000000E7B`) installed, disable or remove it before enabling **NX-Realtek** (`4200000000000E7C`).
 
 <table>
   <tr>
-    <td width="54%" valign="top">
-      <strong>1. Instala el sysmodule en tu microSD</strong><br>
-      Descarga la última versión desde <a href="https://github.com/PHDevHQ/NX-Realtek/releases/latest">Releases</a> y extrae <code>nx-realtek-0.1.0.zip</code> en la raíz de tu tarjeta microSD.<br>
-      <sub>Esto creará <code>atmosphere/contents/4200000000000E7C/</code> con <code>exefs.nsp</code>, <code>flags/boot2.flag</code>, <code>mitm.lst</code> y <code>toolbox.json</code>.</sub>
+    <td width="50%" valign="middle">
+      <strong>1. Install to your microSD card</strong><br>
+      Extract <a href="https://github.com/PHDevHQ/NX-Realtek/releases/latest"><code>nx-realtek-0.1.0.zip</code></a> to the root of your SD card and reboot into emuMMC.
       <br><br>
-      <strong>2. Conecta el adaptador y el cable de red</strong><br>
-      Reinicia tu Nintendo Switch en emuMMC, conecta tu adaptador <strong>Realtek RTL8152B (<code>0BDA:8152</code>)</strong> al puerto USB del dock (o por USB-C OTG directo a la consola) y enlázalo con un cable Ethernet a tu router.
+      <strong>2. Connect the adapter</strong><br>
+      Plug the <strong>RTL8152B</strong> adapter into your dock's USB port (or via USB-C OTG) and connect it to your router with an Ethernet cable.
       <br><br>
-      <strong>3. Verifica la conexión por cable</strong><br>
-      En la consola, ve a <strong>Configuración de la consola → Internet → Configuración de Internet</strong> y confirma que el estado muestre <strong>Conexión con cable</strong> junto con tu dirección MAC e IP.
+      <strong>3. Verify on your Switch</strong><br>
+      Go to <strong>System Settings → Internet</strong> and confirm it shows a <strong>Wired connection</strong> with your MAC and IP address.
     </td>
-    <td width="46%" valign="middle" align="center">
-      <img src=".github/workflows/assets/NX-Realtek-connection-diagram.jpeg" alt="Diagrama de conexión NX-Realtek" width="100%">
+    <td width="50%" valign="middle" align="center">
+      <img src=".github/workflows/assets/NX-Realtek-connection-diagram.jpeg" alt="Connection diagram using an Amazon RTL8152B Ethernet adapter" width="100%">
     </td>
   </tr>
 </table>
 
-## Ficha técnica
+<sub>This creates <code>atmosphere/contents/4200000000000E7C/</code> containing <code>exefs.nsp</code>, <code>flags/boot2.flag</code>, <code>mitm.lst</code>, and <code>toolbox.json</code>.</sub>
 
-| Propiedad | Valor |
+## Specifications
+
+| Property | Value |
 | :--- | :--- |
-| **Adaptador soportado** | Realtek RTL8152B (`0BDA:8152`) |
-| **Modo USB** | CDC-ECM (Configuración 2) → virtual ASIX AX88772 |
+| **Tested adapter** | Amazon Ethernet Adapter (`PN: PS92LQ`) — Realtek RTL8152B (`0BDA:8152`) |
+| **USB mode** | CDC-ECM (Configuration 2) → virtual ASIX AX88772 |
 | **Title ID** | `4200000000000E7C` |
-| **Servicio de estado** | `nxrtlk` |
-| **Configuración y logs** | `sdmc:/config/nx-realtek/` (`config.ini`, `log.txt`) |
-| **Probado en** | Switch V1 (Erista), Horizon OS `22.1.0`, Atmosphère `1.11.1` |
+| **Status service** | `nxrtlk` |
+| **Config & logs** | `sdmc:/config/nx-realtek/` (`config.ini`, `log.txt`) |
+| **Tested on** | Switch V1 (Erista), Horizon OS `22.1.0`, Atmosphère `1.11.1` |
 
 <details>
-<summary><strong>Detalles técnicos de funcionamiento (clic para expandir)</strong></summary>
+<summary><strong>How it works under the hood (click to expand)</strong></summary>
 
-Sin código de RNDIS, CDC-NCM ni tethering de teléfono — únicamente la implementación mínima probada en hardware real:
+No RNDIS, CDC-NCM, or phone tethering code—just the minimal implementation verified on real hardware:
 
-1. Adquiere `0BDA:8152` vía `usbHsQueryAvailableInterfaces`.
-2. Lee la MAC real desde `PLA_IDR (0xC000)` (respaldo: `String[3]`).
-3. Cambia el hardware a **Configuración 2** (`SET_CONFIGURATION=2`) y verifica con `GET_CONFIGURATION`.
-4. Activa **IF=1 alt=1** con `RAW SET_INTERFACE(0x01, 0x0B, wValue=1, wIndex=1)` para evitar la caché desactualizada de `usb:hs`.
-5. Abre Bulk IN (`0x81`, 512 B) y Bulk OUT (`0x02`, 512 B) y envía `SET_ETHERNET_PACKET_FILTER(0x000E)`.
-6. Puentear tramas Ethernet crudas con el adaptador virtual **ASIX AX88772** expuesto al módulo `eth` del sistema.
+1. Acquires `0BDA:8152` via `usbHsQueryAvailableInterfaces`.
+2. Reads the real MAC address from `PLA_IDR (0xC000)` (fallback: `String[3]`).
+3. Switches the device to **Configuration 2** (`SET_CONFIGURATION=2`) and verifies it with `GET_CONFIGURATION`.
+4. Activates **IF=1 alt=1** using `RAW SET_INTERFACE(0x01, 0x0B, wValue=1, wIndex=1)` to bypass `usb:hs`'s stale cache.
+5. Opens Bulk IN (`0x81`, 512 B) and Bulk OUT (`0x02`, 512 B) and sends `SET_ETHERNET_PACKET_FILTER(0x000E)`.
+6. Bridges raw Ethernet frames with the virtual **ASIX AX88772** adapter exposed to the system's `eth` module.
 
 </details>
 
-## Compilación automática en GitHub Actions
+## Automated Build with GitHub Actions
 
-1. Haz un *fork* o sube los cambios a tu repositorio.
-2. En la pestaña **Actions**, el workflow **Build NX-Realtek Sysmodule** descargará `Atmosphere-libs` (commit `e4100b5`, compatible con FW `22.1.0` y GCC 16), compilará el sysmodule y empaquetará **`nx-realtek-0.1.0.zip`**.
-3. Descarga el artifact **`nx-realtek-sysmodule`**.
+1. Fork this repository or upload your changes.
+2. Under **Actions**, the **Build NX-Realtek Sysmodule** workflow fetches `Atmosphere-libs` (commit `e4100b5`, compatible with FW `22.1.0` and GCC 16), builds the sysmodule, and packages **`nx-realtek-0.1.0.zip`**.
+3. Download the **`nx-realtek-sysmodule`** artifact.
 
-## Recuperación rápida
+## Quick Recovery
 
-- Si en algún arranque falla el modo *bridge*, el *crash guard* (`guard.tmp`) baja automáticamente `mode=1` en el siguiente reinicio.
-- Para desactivarlo por completo, borra `sdmc:/atmosphere/contents/4200000000000E7C/`.
+- If bridge mode fails during boot, the crash guard (`guard.tmp`) automatically drops back to `mode=1` on the next reboot.
+- To disable the sysmodule completely, delete `sdmc:/atmosphere/contents/4200000000000E7C/`.
 
-## Créditos
+## Credits
 
-Basado en el adaptador virtual ASIX AX88772 y la capa `usb:hs` MITM de [NX-Tether](https://github.com/dvnvdx/NX-Tether) por `dvnvdx`.
+Built on top of the virtual ASIX AX88772 adapter and `usb:hs` MITM layer from [NX-Tether](https://github.com/dvnvdx/NX-Tether) by `dvnvdx`.
