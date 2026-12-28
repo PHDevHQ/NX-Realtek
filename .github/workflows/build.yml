@@ -1,0 +1,32 @@
+name: Build NX-Realtek Probe
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build .nro
+        run: |
+          source /etc/profile.d/devkit-env.sh
+          make -j$(nproc)
+          ls -lh *.nro
+
+      - name: Upload NRO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx-realtek-probe-nro
+          path: |
+            *.nro
+          retention-days: 30
