@@ -19,6 +19,7 @@
 /* Standard USB requests */
 #define USB_REQ_GET_CONFIGURATION 0x08
 #define USB_REQ_SET_CONFIGURATION 0x09
+#define USB_REQ_SET_INTERFACE     0x0B
 #define USB_REQ_GET_DESCRIPTOR    0x06
 
 /* CDC-ECM class request */
@@ -43,9 +44,11 @@
 
 /* Page-aligned USB DMA/control buffers required by usb:hs */
 static u8 g_ctrl_buf[0x1000] __attribute__((aligned(0x1000)));
+static u8 g_tx_buf[0x1000]   __attribute__((aligned(0x1000)));
 static u8 g_rx_buf[0x1000]   __attribute__((aligned(0x1000)));
 static u8 g_int_buf[0x1000]  __attribute__((aligned(0x1000)));
 static UsbHsInterface g_ifaces[MAX_INTERFACES];
+static u8 g_adapter_mac[6] = {0x74, 0xA7, 0xEA, 0xC3, 0x12, 0x8C};
 
 static FILE *g_log_ts     = NULL;
 static FILE *g_log_latest = NULL;
@@ -380,6 +383,105 @@ static void print_summary(const ProbeSummary *sum) {
     log_printf("============================================================\n");
 }
 
+static u16 ipv4_checksum(const u8 *hdr, u32 len) {
+    u32 sum = 0;
+    for (u32 i = 0; i < len; i += 2) {
+        sum += ((u32)hdr[i] << 8) | hdr[i + 1];
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return (u16)(~sum);
+}
+
+static u32 build_dhcp_discover(u8 *out, const u8 mac[6]) {
+    memset(out, 0, 286);
+    /* Ethernet (14 bytes) */
+    memset(out + 0, 0xFF, 6);          /* Broadcast dst */
+    memcpy(out + 6, mac, 6);           /* Src MAC */
+    out[12] = 0x08; out[13] = 0x00;    /* EtherType IPv4 */
+
+    /* IPv4 (20 bytes) */
+    u8 *ip = out + 14;
+    ip[0] = 0x45;
+    ip[2] = 0x01; ip[3] = 0x10;        /* Total length = 272 */
+    ip[4] = 0x12; ip[5] = 0x34;        /* Identification */
+    ip[8] = 64;                        /* TTL */
+    ip[9] = 17;                        /* UDP */
+    memset(ip + 16, 0xFF, 4);          /* Dst 255.255.255.255 */
+    u16 csum = ipv4_checksum(ip, 20);
+    ip[10] = (u8)(csum >> 8);
+    ip[11] = (u8)(csum & 0xFF);
+
+    /* UDP (8 bytes) */
+    u8 *udp = out + 34;
+    udp[0] = 0x00; udp[1] = 68;        /* Src port 68 */
+    udp[2] = 0x00; udp[3] = 67;        /* Dst port 67 */
+    udp[4] = 0x00; udp[5] = 252;       /* Length = 8 + 244 */
+
+    /* BOOTP / DHCP (244 bytes) */
+    u8 *dhcp = out + 42;
+    dhcp[0] = 1; dhcp[1] = 1; dhcp[2] = 6; /* BOOTREQUEST, Ethernet, HLEN=6 */
+    dhcp[4] = 0x4E; dhcp[5] = 0x58; dhcp[6] = 0x52; dhcp[7] = 0x54; /* xid "NXRT" */
+    dhcp[10] = 0x80; dhcp[11] = 0x00;  /* Broadcast flag */
+    memcpy(dhcp + 28, mac, 6);         /* chaddr */
+    dhcp[236] = 99; dhcp[237] = 130; dhcp[238] = 83; dhcp[239] = 99; /* magic */
+    dhcp[240] = 53; dhcp[241] = 1; dhcp[242] = 1; /* DHCPDISCOVER */
+    dhcp[243] = 55; dhcp[244] = 3; dhcp[245] = 1; dhcp[246] = 3; dhcp[247] = 6;
+    dhcp[248] = 0xFF;                  /* End */
+    return 286;
+}
+
+static bool test_cdc_ecm_dhcp(UsbHsClientEpSession *ep_in, UsbHsClientEpSession *ep_out,
+                              const u8 mac[6]) {
+    u32 pkt_len = build_dhcp_discover(g_tx_buf, mac);
+    u32 sent = 0;
+    Result trc = usbHsEpPostBuffer(ep_out, g_tx_buf, pkt_len, &sent);
+    log_printf("  [TX]   DHCP Discover (len=%u): rc=0x%08X sent=%u\n", pkt_len, trc, sent);
+    if (R_FAILED(trc)) {
+        return false;
+    }
+
+    for (int attempt = 1; attempt <= 5; attempt++) {
+        memset(g_rx_buf, 0, 0x1000);
+        u32 xfer_id = 0;
+        Result rc = usbHsEpPostBufferAsync(ep_in, g_rx_buf, 0x1000, (u64)attempt, &xfer_id);
+        if (R_FAILED(rc)) {
+            log_printf("  [FAIL] PostBufferAsync Bulk IN #%d rc=0x%08X\n", attempt, rc);
+            return false;
+        }
+        Event *ev = usbHsEpGetXferEvent(ep_in);
+        Result wrc = eventWait(ev, 1000000000ULL);
+        if (R_FAILED(wrc)) {
+            log_printf("  [INFO] Bulk IN #%d: timeout 1s\n", attempt);
+            continue;
+        }
+        eventClear(ev);
+        UsbHsXferReport rep;
+        memset(&rep, 0, sizeof(rep));
+        u32 cnt = 0;
+        if (R_FAILED(usbHsEpGetXferReport(ep_in, &rep, 1, &cnt)) || cnt == 0) {
+            continue;
+        }
+        log_printf("  [RX]   Bulk IN #%d: res=0x%08X bytes=%u\n",
+                   attempt, rep.res, rep.transferredSize);
+        if (rep.transferredSize >= 282 &&
+            g_rx_buf[12] == 0x08 && g_rx_buf[13] == 0x00 &&
+            g_rx_buf[23] == 17 &&
+            g_rx_buf[36] == 0x00 && g_rx_buf[37] == 68 &&
+            g_rx_buf[46] == 0x4E && g_rx_buf[47] == 0x58 &&
+            g_rx_buf[48] == 0x52 && g_rx_buf[49] == 0x54) {
+            log_printf("  [WIN!] DHCP OFFER recibido! IP ofrecida: %u.%u.%u.%u\n",
+                       g_rx_buf[58], g_rx_buf[59], g_rx_buf[60], g_rx_buf[61]);
+            return true;
+        } else if (rep.transferredSize > 0) {
+            log_hex("    trama Ethernet recibida", g_rx_buf,
+                    rep.transferredSize > 64 ? 64 : rep.transferredSize);
+        }
+    }
+    return false;
+}
+
 static void run_full_probe(void) {
     ProbeSummary sum;
     memset(&sum, 0, sizeof(sum));
@@ -488,6 +590,7 @@ static void run_full_probe(void) {
     rc = rtl8152_ocp_read(&s, PLA_IDR, MCU_TYPE_PLA, BYTE_EN_DWORD, 8, &xfer);
     if (R_SUCCEEDED(rc) && xfer >= 6) {
         sum.cfg1_ocp_mac_ok = true;
+        memcpy(g_adapter_mac, g_ctrl_buf, 6);
         log_printf("  [OK]   PLA_IDR (0x%04X): MAC=%02X:%02X:%02X:%02X:%02X:%02X (xfer=%u)\n",
                    PLA_IDR, g_ctrl_buf[0], g_ctrl_buf[1], g_ctrl_buf[2],
                    g_ctrl_buf[3], g_ctrl_buf[4], g_ctrl_buf[5], xfer);
@@ -593,12 +696,18 @@ static void run_full_probe(void) {
         .wMaxPacketSize = 16, .bInterval = 8
     };
 
-    UsbHsClientEpSession ep_in_sess, ep_int_sess;
+    /* Bypass stale usb:hs cache: send raw SET_INTERFACE(IF=1, alt=1) */
+    rc = ctrl_xfer(&s, 0x01, USB_REQ_SET_INTERFACE, 1, 1, 0, NULL);
+    log_printf("  RAW SET_INTERFACE(IF=1, alt=1): rc=0x%08X\n", rc);
+    svcSleepThread(50000000ULL); /* 50 ms settle */
+
+    UsbHsClientEpSession ep_in_sess, ep_out_sess, ep_int_sess;
     memset(&ep_in_sess, 0, sizeof(ep_in_sess));
+    memset(&ep_out_sess, 0, sizeof(ep_out_sess));
     memset(&ep_int_sess, 0, sizeof(ep_int_sess));
 
     sum.cfg2_ep_in_ok  = test_open_ep(&s, &ep_in_cfg2,  "CFG2 Bulk IN",  &ep_in_sess, true);
-    sum.cfg2_ep_out_ok = test_open_ep(&s, &ep_out_cfg2, "CFG2 Bulk OUT", NULL, false);
+    sum.cfg2_ep_out_ok = test_open_ep(&s, &ep_out_cfg2, "CFG2 Bulk OUT", &ep_out_sess, true);
     sum.cfg2_ep_int_ok = test_open_ep(&s, &ep_int_cfg2, "CFG2 Int IN",   &ep_int_sess, true);
 
     rc = ctrl_xfer(&s, 0x21, CDC_SET_ETHERNET_PACKET_FILTER, CDC_PACKET_FILTER_DEFAULT, 0, 0, NULL);
@@ -611,11 +720,11 @@ static void run_full_probe(void) {
                                            "CFG2 Int IN 0x83", 1000000000ULL);
         usbHsEpClose(&ep_int_sess);
     }
-    if (sum.cfg2_ep_in_ok) {
-        sum.cfg2_bulk_rx_ok = test_async_rx(&ep_in_sess, g_rx_buf, 0x1000,
-                                            "CFG2 Bulk IN 0x81", 1000000000ULL);
-        usbHsEpClose(&ep_in_sess);
+    if (sum.cfg2_ep_in_ok && sum.cfg2_ep_out_ok) {
+        sum.cfg2_bulk_rx_ok = test_cdc_ecm_dhcp(&ep_in_sess, &ep_out_sess, g_adapter_mac);
     }
+    if (sum.cfg2_ep_out_ok) usbHsEpClose(&ep_out_sess);
+    if (sum.cfg2_ep_in_ok)  usbHsEpClose(&ep_in_sess);
 
     /* Check if Horizon updated its bus interface cache */
     int post_idx = -1;
