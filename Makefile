@@ -1,97 +1,25 @@
-#---------------------------------------------------------------------------------
-.SUFFIXES:
-#---------------------------------------------------------------------------------
+# NX-Realtek: top-level build (pure RTL8152B 0BDA:8152 CDC-ECM sysmodule)
 
-ifeq ($(strip $(DEVKITPRO)),)
-$(error "Please set DEVKITPRO in your environment. export DEVKITPRO=<path to>/devkitpro")
-endif
+TID           := 4200000000000E7C
+VERSION       := 0.1.0
+SYSMODULE_NSP := sysmodule/out/nintendo_nx_arm64_armv8a/release/sysmodule.nsp
 
-TOPDIR ?= $(CURDIR)
-include $(DEVKITPRO)/libnx/switch_rules
+.PHONY: all sysmodule dist clean
 
-#---------------------------------------------------------------------------------
-TARGET		:= nx-realtek-probe
-BUILD		:= build
-SOURCES		:= source
-DATA		:= data
-INCLUDES	:= include
+all: sysmodule
 
-#---------------------------------------------------------------------------------
-APP_TITLE	:= NX-Realtek Probe
-APP_AUTHOR	:= PHDev
-APP_VERSION	:= 0.1.0
+sysmodule:
+	$(MAKE) -C sysmodule
 
-#---------------------------------------------------------------------------------
-ARCH	:= -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
-
-CFLAGS	:= -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES)
-CFLAGS	+= $(INCLUDE) -D__SWITCH__
-CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions
-ASFLAGS	:= -g $(ARCH)
-LDFLAGS	:= -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
-
-LIBS	:= -lnx
-
-#---------------------------------------------------------------------------------
-LIBDIRS	:= $(PORTLIBS) $(LIBNX)
-
-#---------------------------------------------------------------------------------
-ifneq ($(BUILD),$(notdir $(CURDIR)))
-#---------------------------------------------------------------------------------
-
-export OUTPUT	:= $(CURDIR)/$(TARGET)
-export TOPDIR	:= $(CURDIR)
-
-export VPATH	:= $(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
-			$(foreach dir,$(DATA),$(CURDIR)/$(dir))
-
-export DEPSDIR	:= $(CURDIR)/$(BUILD)
-
-CFILES		:= $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
-CPPFILES	:= $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
-SFILES		:= $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
-BINFILES	:= $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
-
-export LD	:= $(CC)
-
-export OFILES_BIN	:= $(addsuffix .o,$(BINFILES))
-export OFILES_SRC	:= $(CPPFILES:.cpp=.o) $(CFILES:.c=.o) $(SFILES:.s=.o)
-export OFILES		:= $(OFILES_BIN) $(OFILES_SRC)
-export HFILES_BIN	:= $(addsuffix .h,$(subst .,_,$(BINFILES)))
-
-export INCLUDE	:= $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
-			$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
-			-I$(CURDIR)/$(BUILD)
-
-export LIBPATHS	:= $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
-
-export NROFLAGS	:= --nacp=$(CURDIR)/$(TARGET).nacp
-
-.PHONY: $(BUILD) clean all
-
-all: $(BUILD)
-
-$(BUILD):
-	@[ -d $@ ] || mkdir -p $@
-	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+dist: sysmodule
+	rm -rf dist nx-realtek-$(VERSION).zip
+	mkdir -p dist/atmosphere/contents/$(TID)/flags
+	cp $(SYSMODULE_NSP) dist/atmosphere/contents/$(TID)/exefs.nsp
+	touch dist/atmosphere/contents/$(TID)/flags/boot2.flag
+	printf 'usb:hs\n' > dist/atmosphere/contents/$(TID)/mitm.lst
+	cp sysmodule/toolbox.json dist/atmosphere/contents/$(TID)/toolbox.json
+	cd dist && zip -r ../nx-realtek-$(VERSION).zip .
 
 clean:
-	@echo clean ...
-	@rm -fr $(BUILD) $(TARGET).nro $(TARGET).nacp $(TARGET).elf
-
-#---------------------------------------------------------------------------------
-else
-.PHONY:	all
-
-DEPENDS	:= $(OFILES:.o=.d)
-
-all: $(OUTPUT).nro
-
-$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
-$(OUTPUT).elf: $(OFILES)
-
--include $(DEPENDS)
-
-#---------------------------------------------------------------------------------
-endif
-#---------------------------------------------------------------------------------
+	$(MAKE) -C sysmodule clean
+	rm -rf dist nx-realtek-*.zip
