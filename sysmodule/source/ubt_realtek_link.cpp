@@ -251,7 +251,7 @@ namespace ams::ubt::link {
             R_TRY(ControlTransfer(ctx, 0x80, UsbReqGetConfiguration, 0, 0, 1, std::addressof(xfer)));
             if (xfer < 1 || g_ctrl_buf[0] != 2) {
                 UBT_LOG_E("rtl: GET_CONFIGURATION returned %u (expected 2)", xfer ? g_ctrl_buf[0] : 0);
-                return Result(140, 999);
+                return MAKERESULT(140, 999);
             }
 
             /* Bypass stale usb:hs cache: activate CDC-ECM Data IF=1 alt=1 directly */
