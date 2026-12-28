@@ -16,10 +16,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
+        
       - name: Build .nro
+        shell: sh
         run: |
-          source /etc/profile.d/devkit-env.sh
+          [ -f /etc/profile.d/devkit-env.sh ] && . /etc/profile.d/devkit-env.sh
           make -j$(nproc)
           ls -lh *.nro
 
