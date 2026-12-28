@@ -1,4 +1,4 @@
-name: Build NX-Realtek Probe
+name: Build NX-Realtek Sysmodule
 
 on:
   push:
@@ -16,18 +16,34 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        
-      - name: Build .nro
+
+      - name: Fetch Atmosphere-libs (FW 22.1.0 / Atmosphère 1.11.1 + GCC 16 fix)
+        shell: sh
+        run: |
+          mkdir -p lib
+          git clone https://github.com/Atmosphere-NX/Atmosphere-libs.git lib/Atmosphere-libs
+          cd lib/Atmosphere-libs
+          git checkout e4100b5
+
+      - name: Ensure zip tool is installed
+        shell: sh
+        run: |
+          if ! command -v zip >/dev/null 2>&1; then
+            apt-get update && apt-get install -y zip
+          fi
+
+      - name: Build sysmodule & package dist zip
         shell: sh
         run: |
           [ -f /etc/profile.d/devkit-env.sh ] && . /etc/profile.d/devkit-env.sh
-          make -j$(nproc)
-          ls -lh *.nro
+          make dist
+          ls -lh nx-realtek-*.zip sysmodule/out/nintendo_nx_arm64_armv8a/release/sysmodule.nsp
 
-      - name: Upload NRO artifact
+      - name: Upload NX-Realtek release zip
         uses: actions/upload-artifact@v4
         with:
-          name: nx-realtek-probe-nro
+          name: nx-realtek-sysmodule
           path: |
-            *.nro
+            nx-realtek-*.zip
+            sysmodule/out/nintendo_nx_arm64_armv8a/release/sysmodule.nsp
           retention-days: 30
