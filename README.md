@@ -1,4 +1,6 @@
-# NX-Realtek (v0.1.0)
+<p align="center">
+  <img src="https://raw.githubusercontent.com/PHDevHQ/NX-Realtek/e270113056b039a9419cc59a23613ef43a416d8f/.github/workflows/assets/NX-Realtek-logo.svg" alt="NX-Realtek Logo" width="100%">
+</p>
 
 Sysmodule para Nintendo Switch (Atmosphère **1.11.1** / Horizon OS **22.1.0**) que habilita adaptadores Ethernet USB **Realtek RTL8152B (`0BDA:8152`)** usando el modo **CDC-ECM** (Configuración USB 2) y exponiendo un adaptador virtual **ASIX AX88772** al módulo `eth` del sistema.
 
