@@ -389,6 +389,10 @@ namespace ams::ubt::link {
                         if (R_FAILED(rc)) {
                             g_tx_dropped.fetch_add(1);
                             SetLastError(rc);
+                            if (logged_errors < 5) {
+                                ++logged_errors;
+                                UBT_LOG_E("rtl: TX post error (rc=0x%x, slot=%zu)", rc.GetValue(), slot);
+                            }
                             g_link_failed = true;
                             break;
                         }
@@ -410,9 +414,14 @@ namespace ams::ubt::link {
                         }
                         ev = usbHsEpGetXferEvent(std::addressof(g_ctx.ep_out));
                     }
-                    if (R_FAILED(eventWait(ev, ControlTimeoutMs * MsToNs))) {
+                    if (const Result wait_rc = eventWait(ev, ControlTimeoutMs * MsToNs); R_FAILED(wait_rc)) {
                         if (g_link_up.load()) {
                             g_tx_dropped.fetch_add(inflight);
+                            SetLastError(wait_rc);
+                            if (logged_errors < 5) {
+                                ++logged_errors;
+                                UBT_LOG_E("rtl: TX wait error (rc=0x%x, inflight=%zu)", wait_rc.GetValue(), inflight);
+                            }
                             g_link_failed = true;
                         }
                         break;
@@ -429,12 +438,10 @@ namespace ams::ubt::link {
                         reap_rc = usbHsEpGetXferReport(std::addressof(g_ctx.ep_out), reports,
                                                        static_cast<u32>(MaxTxUrbs), std::addressof(cnt));
                     }
-                    if (R_FAILED(reap_rc) || cnt == 0) {
+                    if (R_FAILED(reap_rc)) {
                         if (g_link_up.load()) {
-                            g_tx_dropped.fetch_add(1);
-                            if (R_FAILED(reap_rc)) {
-                                SetLastError(reap_rc);
-                            }
+                            g_tx_dropped.fetch_add(inflight);
+                            SetLastError(reap_rc);
                             if (logged_errors < 5) {
                                 ++logged_errors;
                                 UBT_LOG_E("rtl: TX reap error (rc=0x%x, cnt=%u)", reap_rc.GetValue(), cnt);
@@ -442,6 +449,9 @@ namespace ams::ubt::link {
                             g_link_failed = true;
                         }
                         break;
+                    }
+                    if (cnt == 0) {
+                        continue;
                     }
 
                     for (u32 r = 0; r < cnt; ++r) {
@@ -522,11 +532,13 @@ namespace ams::ubt::link {
                                 }
                             } else if (R_FAILED(reports[r].res)) {
                                 SetLastError(reports[r].res);
+                                UBT_LOG_E("rtl: RX error (res=0x%x, slot=%zu)", reports[r].res, slot);
                                 g_link_failed = true;
                                 break;
                             }
 
                             if (!g_link_failed.load() && !submit(slot)) {
+                                UBT_LOG_E("rtl: RX resubmit failed (slot=%zu)", slot);
                                 g_link_failed = true;
                                 break;
                             }
