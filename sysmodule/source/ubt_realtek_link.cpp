@@ -48,6 +48,7 @@ namespace ams::ubt::link {
         /* Transfer sizing */
         constexpr s32    MaxInterfaces   = 16;
         constexpr size_t MaxRxUrbs       = 4;
+        constexpr size_t MaxTxUrbs       = 4;
         constexpr u32    RxBufferSize    = 0x1000;
         constexpr u32    TxBufferSize    = 0x1000;
         constexpr u32    BulkMaxPacket   = 512;
@@ -60,6 +61,7 @@ namespace ams::ubt::link {
             bool                  ep_in_open  = false;
             bool                  ep_out_open = false;
             size_t                rx_urb_count = 1;
+            size_t                tx_urb_count = 1;
             ::UsbHsInterface      if_info     = {};
             ::UsbHsClientIfSession if_session = {};
             ::UsbHsClientEpSession ep_in      = {};
@@ -69,7 +71,7 @@ namespace ams::ubt::link {
 
         /* Page-aligned USB DMA buffers */
         alignas(0x1000) u8 g_ctrl_buf[0x1000];
-        alignas(0x1000) u8 g_tx_buf[TxBufferSize];
+        alignas(0x1000) u8 g_tx_buf[MaxTxUrbs][TxBufferSize];
         alignas(0x1000) u8 g_rx_buf[MaxRxUrbs][RxBufferSize];
         ::UsbHsInterface g_interfaces[MaxInterfaces];
 
@@ -287,8 +289,15 @@ namespace ams::ubt::link {
             }
             ctx.ep_in_open = true;
 
-            R_TRY(usbHsIfOpenUsbEp(std::addressof(ctx.if_session), std::addressof(ctx.ep_out),
-                                   1, TxBufferSize, std::addressof(ep_out_desc)));
+            ctx.tx_urb_count = MaxTxUrbs;
+            if (const Result rc = usbHsIfOpenUsbEp(std::addressof(ctx.if_session), std::addressof(ctx.ep_out),
+                                                   static_cast<u16>(ctx.tx_urb_count), TxBufferSize, std::addressof(ep_out_desc));
+                R_FAILED(rc)) {
+                UBT_LOG_I("rtl: OpenUsbEp 0x02 with %zu URBs failed (0x%x), retrying with 1", ctx.tx_urb_count, rc.GetValue());
+                ctx.tx_urb_count = 1;
+                R_TRY(usbHsIfOpenUsbEp(std::addressof(ctx.if_session), std::addressof(ctx.ep_out),
+                                       1, TxBufferSize, std::addressof(ep_out_desc)));
+            }
             ctx.ep_out_open = true;
 
             /* Enable directed, broadcast, and multicast Ethernet frames */
@@ -298,7 +307,7 @@ namespace ams::ubt::link {
                 std::scoped_lock st(g_status_lock);
                 std::memcpy(g_mac, ctx.mac, sizeof(g_mac));
             }
-            UBT_LOG_I("rtl: CDC-ECM link UP (rx_urbs=%zu)", ctx.rx_urb_count);
+            UBT_LOG_I("rtl: CDC-ECM link UP (rx_urbs=%zu, tx_urbs=%zu)", ctx.rx_urb_count, ctx.tx_urb_count);
             R_SUCCEED();
         }
 
@@ -324,72 +333,139 @@ namespace ams::ubt::link {
 
         void TxThreadFunction(void *) {
             u32 logged_errors = 0;
+            ::UsbHsXferReport reports[MaxTxUrbs];
+
             while (true) {
                 GetTxEvent().Wait();
+
+                bool pending[MaxTxUrbs] = {};
+                u32  xfer_ids[MaxTxUrbs] = {};
+                u16  pending_len[MaxTxUrbs] = {};
+                size_t inflight = 0;
+                const size_t tx_n = std::clamp<size_t>(g_ctx.tx_urb_count, 1, MaxTxUrbs);
+
                 while (g_link_up.load() && !g_link_failed.load()) {
-                    u8 frame[FrameSlotSize];
-                    size_t length = 0;
-                    {
-                        std::scoped_lock lk(g_tx_lock);
-                        if (g_tx_count == 0) {
+                    /* Fill all free TX URB slots directly from g_tx_queue (single memcpy) */
+                    while (inflight < tx_n && g_link_up.load() && !g_link_failed.load()) {
+                        size_t slot = tx_n;
+                        for (size_t i = 0; i < tx_n; ++i) {
+                            if (!pending[i]) {
+                                slot = i;
+                                break;
+                            }
+                        }
+                        if (slot >= tx_n) {
                             break;
                         }
-                        length = g_tx_len[g_tx_head];
-                        std::memcpy(frame, g_tx_queue[g_tx_head], length);
-                        g_tx_head = (g_tx_head + 1) % TxQueueSlots;
-                        --g_tx_count;
+
+                        size_t length = 0;
+                        {
+                            std::scoped_lock lk(g_tx_lock);
+                            if (g_tx_count == 0) {
+                                break;
+                            }
+                            length = g_tx_len[g_tx_head];
+                            std::memcpy(g_tx_buf[slot], g_tx_queue[g_tx_head], length);
+                            g_tx_head = (g_tx_head + 1) % TxQueueSlots;
+                            --g_tx_count;
+                        }
+
+                        /* Pad by 1 byte if exact multiple of 512 to guarantee a short USB packet */
+                        size_t total = length;
+                        if ((total % BulkMaxPacket) == 0) {
+                            g_tx_buf[slot][total++] = 0;
+                        }
+
+                        Result rc;
+                        {
+                            std::scoped_lock io(g_io_lock);
+                            if (!g_ctx.ep_out_open) {
+                                break;
+                            }
+                            rc = usbHsEpPostBufferAsync(std::addressof(g_ctx.ep_out), g_tx_buf[slot],
+                                                        static_cast<u32>(total), static_cast<u64>(slot),
+                                                        std::addressof(xfer_ids[slot]));
+                        }
+                        if (R_FAILED(rc)) {
+                            g_tx_dropped.fetch_add(1);
+                            SetLastError(rc);
+                            g_link_failed = true;
+                            break;
+                        }
+
+                        pending[slot] = true;
+                        pending_len[slot] = static_cast<u16>(length);
+                        ++inflight;
                     }
 
-                    /* Pad by 1 byte if exact multiple of 512 to guarantee a short USB packet */
-                    std::memcpy(g_tx_buf, frame, length);
-                    size_t total = length;
-                    if ((total % BulkMaxPacket) == 0) {
-                        g_tx_buf[total++] = 0;
+                    if (!g_link_up.load() || g_link_failed.load() || inflight == 0) {
+                        break;
                     }
 
-                    u32 xfer_id = 0;
-                    Result rc;
+                    ::Event *ev = nullptr;
                     {
                         std::scoped_lock io(g_io_lock);
                         if (!g_ctx.ep_out_open) {
                             break;
                         }
-                        rc = usbHsEpPostBufferAsync(std::addressof(g_ctx.ep_out), g_tx_buf,
-                                                    static_cast<u32>(total), 1, std::addressof(xfer_id));
+                        ev = usbHsEpGetXferEvent(std::addressof(g_ctx.ep_out));
                     }
-                    if (R_FAILED(rc)) {
-                        g_tx_dropped.fetch_add(1);
-                        SetLastError(rc);
-                        g_link_failed = true;
-                        break;
-                    }
-
-                    ::Event *ev = usbHsEpGetXferEvent(std::addressof(g_ctx.ep_out));
                     if (R_FAILED(eventWait(ev, ControlTimeoutMs * MsToNs))) {
-                        g_tx_dropped.fetch_add(1);
-                        g_link_failed = true;
+                        if (g_link_up.load()) {
+                            g_tx_dropped.fetch_add(inflight);
+                            g_link_failed = true;
+                        }
                         break;
                     }
                     eventClear(ev);
 
-                    ::UsbHsXferReport rep = {};
                     u32 cnt = 0;
-                    if (R_FAILED(usbHsEpGetXferReport(std::addressof(g_ctx.ep_out), std::addressof(rep), 1, std::addressof(cnt))) ||
-                        cnt == 0 || R_FAILED(rep.res)) {
-                        g_tx_dropped.fetch_add(1);
-                        if (cnt > 0 && R_FAILED(rep.res)) {
-                            SetLastError(rep.res);
+                    Result reap_rc;
+                    {
+                        std::scoped_lock io(g_io_lock);
+                        if (!g_ctx.ep_out_open) {
+                            break;
                         }
-                        if (logged_errors < 5) {
-                            ++logged_errors;
-                            UBT_LOG_E("rtl: TX error (res=0x%x)", cnt ? rep.res : 0);
+                        reap_rc = usbHsEpGetXferReport(std::addressof(g_ctx.ep_out), reports,
+                                                       static_cast<u32>(MaxTxUrbs), std::addressof(cnt));
+                    }
+                    if (R_FAILED(reap_rc) || cnt == 0) {
+                        if (g_link_up.load()) {
+                            g_tx_dropped.fetch_add(1);
+                            if (R_FAILED(reap_rc)) {
+                                SetLastError(reap_rc);
+                            }
+                            if (logged_errors < 5) {
+                                ++logged_errors;
+                                UBT_LOG_E("rtl: TX reap error (rc=0x%x, cnt=%u)", reap_rc.GetValue(), cnt);
+                            }
+                            g_link_failed = true;
                         }
-                        g_link_failed = true;
                         break;
                     }
 
-                    g_tx_packets.fetch_add(1);
-                    g_tx_bytes.fetch_add(length);
+                    for (u32 r = 0; r < cnt; ++r) {
+                        const size_t slot = static_cast<size_t>(reports[r].id);
+                        if (slot >= tx_n || !pending[slot]) {
+                            continue;
+                        }
+                        pending[slot] = false;
+                        --inflight;
+
+                        if (R_FAILED(reports[r].res)) {
+                            g_tx_dropped.fetch_add(1);
+                            SetLastError(reports[r].res);
+                            if (logged_errors < 5) {
+                                ++logged_errors;
+                                UBT_LOG_E("rtl: TX error (res=0x%x)", reports[r].res);
+                            }
+                            g_link_failed = true;
+                            break;
+                        }
+
+                        g_tx_packets.fetch_add(1);
+                        g_tx_bytes.fetch_add(pending_len[slot]);
+                    }
                 }
             }
         }
@@ -423,11 +499,6 @@ namespace ams::ubt::link {
             ::UsbHsXferReport reports[MaxRxUrbs];
 
             while (g_link_up.load() && !g_link_failed.load() && !g_relink_requested.load()) {
-                if (IsDeviceGone(ctx)) {
-                    UBT_LOG_I("rtl: adapter unplugged");
-                    break;
-                }
-
                 if (R_SUCCEEDED(eventWait(ev, 100 * MsToNs))) {
                     eventClear(ev);
                     u32 count = 0;
@@ -467,6 +538,10 @@ namespace ams::ubt::link {
                 const s64 now = NowMs();
                 if (now - last_tick_ms >= 100) {
                     last_tick_ms = now;
+                    if (IsDeviceGone(ctx)) {
+                        UBT_LOG_I("rtl: adapter unplugged");
+                        break;
+                    }
                     GetVirtualAdapter().Tick();
                     guard::Poll();
                 }
@@ -563,18 +638,22 @@ namespace ams::ubt::link {
             g_tx_dropped.fetch_add(1);
             return false;
         }
+        bool need_signal = false;
         {
             std::scoped_lock lk(g_tx_lock);
             if (g_tx_count == TxQueueSlots) {
                 g_tx_dropped.fetch_add(1);
                 return false;
             }
+            need_signal = (g_tx_count == 0);
             const u32 slot = (g_tx_head + g_tx_count) % TxQueueSlots;
             std::memcpy(g_tx_queue[slot], frame, length);
             g_tx_len[slot] = static_cast<u16>(length);
             ++g_tx_count;
         }
-        GetTxEvent().Signal();
+        if (need_signal) {
+            GetTxEvent().Signal();
+        }
         return true;
     }
 
