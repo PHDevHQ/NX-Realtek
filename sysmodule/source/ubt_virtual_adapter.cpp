@@ -67,7 +67,7 @@ namespace ams::ubt {
         /* A bulk IN transfer is never completed sooner than this after it was posted. On real */
         /* hardware a completion cannot arrive before the call that posted the transfer has    */
         /* returned; the client is entitled to rely on that.                                   */
-        constexpr s64 MinUrbAgeUs = 150;
+        constexpr s64 MinUrbAgeUs = 50;
 
         /* How long completion reports may sit unread before it is noted in the log. */
         constexpr s64 StalledReportUs = 500000;
