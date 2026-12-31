@@ -2,7 +2,7 @@ name: Build NX-Realtek Sysmodule
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "main", "master", "perf/**" ]
   pull_request:
     branches: [ "main", "master" ]
   workflow_dispatch:
